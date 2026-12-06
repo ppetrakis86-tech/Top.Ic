@@ -6,7 +6,7 @@
 χωρίς spatial loss. --perm-seed: τεστ ανακατέματος (Ε3), οι θέσεις των ειδικών του B ανακατεύονται πριν τη Φάση 2.
 Μέτρα στα --eval-at tokens: val Γ2 (val_new) και val Γ1 (val_old), ίδια μορφή με το finetune.json (g2dreport.delta).
 
-    python -m lightstorm.seqlang run --ckpt R/el/s0/B/epoch1.pt --new wiki_en --old wiki_el --out R/el/s0/p2 --arm B \
+    python -m lightstorm.seqlang [run] --ckpt R/el/s0/B/epoch1.pt --new wiki_en --old wiki_el --out R/el/s0/p2 --arm B \
         --corpus corpus_r3 --manifest r3_data_manifest.json --seed 0
     python -m lightstorm.seqlang report --root R --out summary_06.txt
 """
@@ -154,34 +154,41 @@ def report(a):
         rows = {}
         for sd in sorted(glob.glob(os.path.join(dr, "s*"))):
             try:
-                rows[os.path.basename(sd)] = {k: json.load(open(os.path.join(sd, "p2", k, "seqlang.json")))
-                                              for k in ("A", "B")}
-            except OSError:
-                lines.append(f"{name}/{os.path.basename(sd)}: λείπει run")
+                rows[os.path.basename(sd)] = {os.path.basename(os.path.dirname(f)): json.load(open(f))
+                                              for f in glob.glob(os.path.join(sd, "p2", "*", "seqlang.json"))}
+                assert "A" in rows[os.path.basename(sd)]
+            except (OSError, AssertionError):
+                rows.pop(os.path.basename(sd), None)
+                lines.append(f"{name}/{os.path.basename(sd)}: λείπει το A")
         if not rows:
             continue
         tau = float(np.mean([r["A"]["history"][-1]["val_new"] for r in rows.values()]))
         lines.append(f"\n== {name} · τ = {tau:.4f} (μέσο val Γ2 του A στο τέλος) · {len(rows)} seeds ==")
-        lines.append("seed | Τ_A | Τ_B | Τ_B/Τ_A | Ε_A | Ε_B | Ξ_A | Ξ_B | Δ | προέκτ.")
-        e1 = e2 = 0
-        ds = []
-        for s, r in rows.items():
-            ta, tb = tokens_to(r["A"], tau), tokens_to(r["B"], tau)
-            ratio = tb / ta if ta and tb is not None else None
-            d, m_b, x_b, xa_at, extra = delta(r["A"], r["B"])
-            ds.append(d)
-            e1 += bool(d >= a.delta_min)
-            e2 += bool(ratio is not None and ratio <= a.speed_max)
-            fmt = lambda v: "—" if v is None else f"{v / 1e6:.2f}M"
-            lines.append(f"{s} | {fmt(ta)} | {fmt(tb)} | {'—' if ratio is None else f'{ratio:.2f}'} | "
-                         f"{area(r['A']):.4f} | {area(r['B']):.4f} | {r['A']['X']:+.4f} | {r['B']['X']:+.4f} | "
-                         f"{d:+.4f} | {'ναι' if extra else ''}")
-        n = len(rows)
-        need = math.ceil(n * a.share)
-        verdict[name] = {"E1": bool(e1 >= need), "E2": bool(e2 >= need)}
-        lines.append(f"Ε1 (Δ ≥ {a.delta_min}) {e1}/{n} → {'ΣΤΕΚΕΙ' if e1 >= need else 'ΔΕΝ ΣΤΕΚΕΙ'} · "
-                     f"Ε2 (Τ_B/Τ_A ≤ {a.speed_max}) {e2}/{n} → {'ΣΤΕΚΕΙ' if e2 >= need else 'ΔΕΝ ΣΤΕΚΕΙ'}")
-        lines.append(f"αναφορά: μέσο Δ {np.mean(ds):+.4f}, Δ>0 σε {sum(d > 0 for d in ds)}/{n}")
+        for arm in a.arms.split(","):
+            have = {s: r for s, r in rows.items() if arm in r}
+            if not have:
+                continue
+            lines.append(f"-- {arm} έναντι A --")
+            lines.append("seed | Τ_A | Τ_B | Τ_B/Τ_A | Ε_A | Ε_B | Ξ_A | Ξ_B | Δ | προέκτ.")
+            e1 = e2 = 0
+            ds = []
+            for s, r in have.items():
+                ta, tb = tokens_to(r["A"], tau), tokens_to(r[arm], tau)
+                ratio = tb / ta if ta and tb is not None else None
+                d, m_b, x_b, xa_at, extra = delta(r["A"], r[arm])
+                ds.append(d)
+                e1 += bool(d >= a.delta_min)
+                e2 += bool(ratio is not None and ratio <= a.speed_max)
+                fmt = lambda v: "—" if v is None else f"{v / 1e6:.2f}M"
+                lines.append(f"{s} | {fmt(ta)} | {fmt(tb)} | {'—' if ratio is None else f'{ratio:.2f}'} | "
+                             f"{area(r['A']):.4f} | {area(r[arm]):.4f} | {r['A']['X']:+.4f} | {r[arm]['X']:+.4f} | "
+                             f"{d:+.4f} | {'ναι' if extra else ''}")
+            n = len(have)
+            need = math.ceil(n * a.share)
+            verdict[f"{name}/{arm}"] = {"forget": bool(e1 >= need), "speed": bool(e2 >= need)}
+            lines.append(f"ξέχασμα (Δ ≥ {a.delta_min}) {e1}/{n} → {'ΣΤΕΚΕΙ' if e1 >= need else 'ΔΕΝ ΣΤΕΚΕΙ'} · "
+                         f"ταχύτητα (Τ_B/Τ_A ≤ {a.speed_max}) {e2}/{n} → {'ΣΤΕΚΕΙ' if e2 >= need else 'ΔΕΝ ΣΤΕΚΕΙ'}")
+            lines.append(f"αναφορά: μέσο Δ {np.mean(ds):+.4f}, Δ>0 σε {sum(d > 0 for d in ds)}/{n}")
         opp = os.path.join(a.root, a.opposite.get(name, ""))
         for arm in ("A", "B"):
             p1 = sorted(glob.glob(os.path.join(opp, "s*", arm, "epoch1.json")))
@@ -222,30 +229,35 @@ def unique_needed(budgets, vals, target):
 def report_b(a):
     """Μέρος Β (σπάνια δεδομένα): ROOT/s*/U<N>/{A,B}/seqlang.json. Οικονομία S = 1 − U_B*/U_max, όπου U_B* τα μοναδικά
     tokens που θέλει το B για να φτάσει το val νέας γλώσσας του A στο U_max."""
-    lines, wins, worse, n = [], 0, 0, 0
+    lines, tally = [], {}
     for sd in sorted(glob.glob(os.path.join(a.root, "s*"))):
         cells = {}
         for f in glob.glob(os.path.join(sd, "U*", "*", "seqlang.json")):
             r = json.load(open(f))
             cells.setdefault(r["arm"], {})[r["new_unique"]] = r["history"][-1]
-        if set(cells) < {"A", "B"}:
-            lines.append(f"{os.path.basename(sd)}: λείπουν runs")
+        if "A" not in cells:
+            lines.append(f"{os.path.basename(sd)}: λείπει το A")
             continue
-        bud = sorted(cells["B"])
         target = cells["A"][max(cells["A"])]["val_new"]
-        ub = unique_needed(bud, [cells["B"][u]["val_new"] for u in bud], target)
-        save = None if ub is None else 1 - ub / max(bud)
-        old_gap = cells["B"][max(bud)]["val_old"] - cells["A"][max(cells["A"])]["val_old"]
-        n += 1
-        wins += save is not None and save >= a.save_min
-        worse += old_gap > a.delta_min
-        lines.append(f"{os.path.basename(sd)} · στόχος {target:.4f} · " +
-                     " · ".join(f"U {u / 1e6:g}M A {cells['A'][u]['val_new']:.4f} B {cells['B'][u]['val_new']:.4f}"
-                                for u in bud if u in cells["A"]) +
-                     f" · S {'—' if save is None else f'{save:+.0%}'} · παλιές B−A {old_gap:+.4f}")
-    need = math.ceil(n * a.share)
-    lines.append(f"Ε3 (S ≥ {a.save_min:.0%}) {wins}/{n} → {'ΣΤΕΚΕΙ' if wins >= need and not worse else 'ΔΕΝ ΣΤΕΚΕΙ'}"
-                 f" · παλιές γλώσσες χειρότερες > {a.delta_min} σε {worse}/{n}")
+        for arm in a.arms.split(","):
+            if arm not in cells:
+                continue
+            bud = sorted(cells[arm])
+            ub = unique_needed(bud, [cells[arm][u]["val_new"] for u in bud], target)
+            save = None if ub is None else 1 - ub / max(bud)
+            old_gap = cells[arm][max(bud)]["val_old"] - cells["A"][max(cells["A"])]["val_old"]
+            st = tally.setdefault(arm, [0, 0, 0])
+            st[0] += 1
+            st[1] += bool(save is not None and save >= a.save_min)
+            st[2] += bool(old_gap > a.delta_min)
+            lines.append(f"{os.path.basename(sd)} {arm} · στόχος {target:.4f} · " +
+                         " · ".join(f"U {u / 1e6:g}M A {cells['A'][u]['val_new']:.4f} {arm} {cells[arm][u]['val_new']:.4f}"
+                                    for u in bud if u in cells["A"]) +
+                         f" · S {'—' if save is None else f'{save:+.0%}'} · παλιές {arm}−A {old_gap:+.4f}")
+    for arm, (n, wins, worse) in tally.items():
+        need = math.ceil(n * a.share)
+        lines.append(f"{arm}: οικονομία (S ≥ {a.save_min:.0%}) {wins}/{n} → "
+                     f"{'ΣΤΕΚΕΙ' if wins >= need and not worse else 'ΔΕΝ ΣΤΕΚΕΙ'} · παλιές χειρότερες > {a.delta_min} σε {worse}/{n}")
     text = "\n".join(lines)
     print(text)
     if a.out:
@@ -253,9 +265,10 @@ def report_b(a):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run")
+    import sys
+    is_report = len(sys.argv) > 1 and sys.argv[1] == "report"
+    r = argparse.ArgumentParser(prog="seqlang [run]")
+    r.add_argument("--trace", default=None, help="για τη συμβατότητα με την ουρά (δεν χρησιμοποιείται)")
     r.add_argument("--ckpt", required=True)
     r.add_argument("--arm", required=True, help="φάκελος εξόδου: A, B ή B-perm")
     r.add_argument("--out", required=True)
@@ -278,7 +291,7 @@ def main():
     r.add_argument("--save", action="store_true")
     r.add_argument("--deterministic", action="store_true")
     r.add_argument("--max-steps", type=int, default=0, help="μόνο για δοκιμές")
-    p = sub.add_parser("report")
+    p = argparse.ArgumentParser(prog="seqlang report")
     p.add_argument("--root", required=True, help="φάκελοι κατεύθυνσης (el2en, en2el) με s*/{A,B}/epoch1.json, s*/p2/*")
     p.add_argument("--out", default=None)
     p.add_argument("--delta-min", type=float, default=0.02)
@@ -286,12 +299,14 @@ def main():
     p.add_argument("--share", type=float, default=5 / 6)
     p.add_argument("--save-min", type=float, default=0.10)
     p.add_argument("--part", choices=("A", "B"), default="A")
-    a = ap.parse_args()
-    a.opposite = {"el2en": "en2el", "en2el": "el2en"}
-    if a.cmd == "run":
-        run(a)
-    else:
+    p.add_argument("--arms", default="B,B-pulse", help="σκέλη που συγκρίνονται με το A")
+    if is_report:
+        a = p.parse_args(sys.argv[2:])
+        a.opposite = {"el2en": "en2el", "en2el": "el2en"}
         (report if a.part == "A" else report_b)(a)
+    else:
+        argv = sys.argv[1:]
+        run(r.parse_args(argv[1:] if argv[:1] == ["run"] else argv))
 
 
 if __name__ == "__main__":
