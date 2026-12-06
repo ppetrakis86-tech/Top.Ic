@@ -117,7 +117,7 @@ def shuffle_test(model, val, ctx, device, base_loss, batch=32):
 
 
 # πείραμα 3: (d_model, layers, heads). FFN 1× και expert d→d/4→d όπως στο 7M.
-SIZES = {"7M": (256, 4, 4), "25M": (512, 6, 8), "58M": (768, 8, 12), "110M": (1024, 10, 16)}
+SIZES = {"tiny": (128, 4, 4), "7M": (256, 4, 4), "25M": (512, 6, 8), "58M": (768, 8, 12), "110M": (1024, 10, 16)}
 
 
 def main():

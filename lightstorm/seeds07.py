@@ -1,0 +1,325 @@
+"""#07: τι κάνει το seed να αλλάζει τη λήθη. Κανόνες: METRICS.md «#07» (γράφτηκαν πριν τρέξει τίποτα).
+
+Μοντέλο «tiny» (128/4/4), χάρτης 4×4, k=5. Ίδιο σχήμα με το G2δ: Φάση 1 χωρίς UESP, Φάση 2 uesp_en 5M, A-όλοι / B-όλοι.
+Δ = λήθη σε ίση μάθηση (delta_eq: όπως G2δ, χωρίς προέκταση).
+
+    python -m lightstorm.seeds07 jobs --stage b1 --root runs_07 > jobs_b1.json
+    python -m lightstorm.queue_runs --jobs jobs_b1.json --state runs_07/q_b1
+    python -m lightstorm.seeds07 report --root runs_07 [--corpus corpus_r3 --manifest r3_data_manifest.json]
+
+Φάκελοι: ROOT/<stage>/<tag>/{A,B}/epoch1.pt · ROOT/<stage>/<tag>/ft<o>/{A-all,B-all}/finetune.json (o = ft-seed).
+"""
+import argparse
+import glob
+import json
+import math
+import os
+import sys
+
+import numpy as np
+
+from .g2dreport import curve
+
+OLD_SRC = "wiki_el,wiki_en,greeklish,clean"
+FT_LR = 2e-4                       # = 0,1 × lr Φάσης 1 του tiny (2e-3, κανόνας lr ∝ 1/πλάτος), όπως 1e-4 στο 7M
+EVAL_AT = "0,0.5e6,1e6,1.5e6,2.5e6,3.5e6,5e6"
+B1_SEEDS = list(range(12))
+B4_SEEDS = list(range(12, 20))
+B3_VALUES = list(range(1, 7))
+N_PERM = 20
+
+
+# ---------------------------------------------------------------- jobs
+
+def _frac(manifest):
+    src = {k: v for k, v in json.load(open(manifest))["sources"].items() if isinstance(v, dict) and "train_tokens" in v}
+    return sum(src[k]["train_tokens"] for k in OLD_SRC.split(",")) / sum(v["train_tokens"] for v in src.values()) * (1 - 1e-9)
+
+
+def p1(out, arm, seed, data_seed, key_seed, a):
+    frac = a.train_frac if a.train_frac else _frac(a.manifest)
+    args = ["--epochs", "1", "--eval-every", "1000", "--vocab", "16384", "--corpus", a.corpus, "--manifest", a.manifest,
+            "--deterministic", "--ckpt-every", "1000", "--size", "tiny", "--side", "4", "--seed", str(seed),
+            "--data-seed", str(data_seed), "--sources", OLD_SRC, "--train-frac", f"{frac:.9f}"]
+    if key_seed is not None:
+        args += ["--key-seed", str(key_seed)]
+    return {"out": out, "arm": arm, "gb": a.gb, "args": args}
+
+
+def p2(base, arm_dir, ft_seed, a):
+    name = f"{arm_dir}-all"
+    return {"out": os.path.join(base, f"ft{ft_seed}"), "arm": name, "gb": a.gb, "module": "lightstorm.finetune",
+            "done": "finetune.json",
+            "args": ["--ckpt", os.path.join(base, arm_dir, "epoch1.pt"), "--mode", "all", "--corpus", a.corpus,
+                     "--manifest", a.manifest, "--new", "uesp_en", "--old", OLD_SRC, "--seed", str(ft_seed),
+                     "--deterministic", "--lr", str(FT_LR), "--eval-at", EVAL_AT]}
+
+
+def jobs(a):
+    R, out = a.root, []
+    if a.stage == "b0":
+        base = f"{R}/b0/s99"
+        out = [p1(base, arm, 99, 99, None, a) for arm in "AB"] + [p2(base, arm, 99, a) for arm in "AB"]
+    elif a.stage in ("b1", "b4"):
+        seeds = B1_SEEDS if a.stage == "b1" else B4_SEEDS
+        out = [p1(f"{R}/{a.stage}/s{s}", arm, s, s, None, a) for s in seeds for arm in "AB"]
+        out += [p2(f"{R}/{a.stage}/s{s}", arm, s, a) for s in seeds for arm in "AB"]
+    elif a.stage == "b2":
+        out = [p2(f"{R}/b1/s{s}", arm, o + s, a) for s in B1_SEEDS for o in (100, 200) for arm in "AB"]
+    elif a.stage == "b3":
+        # βάση: seed 0 / data 0 / key 0 / ft 0 (= b1/s0). Αλλάζει ένα κομμάτι τη φορά.
+        for v in B3_VALUES:
+            out.append(p1(f"{R}/b3/key{v}", "B", 0, 0, v, a))            # A δεν έχει χάρτη: το A του b1/s0
+            for fam, (sd, dd) in (("w", (v, 0)), ("data", (0, v))):
+                out += [p1(f"{R}/b3/{fam}{v}", arm, sd, dd, 0 if fam == "w" else None, a) for arm in "AB"]
+        for v in B3_VALUES:
+            out.append(p2(f"{R}/b3/key{v}", "B", 0, a))
+            out += [p2(f"{R}/b3/{fam}{v}", arm, 0, a) for fam in ("w", "data") for arm in "AB"]
+    if a.phase != "all":                     # η ουρά δεν περιμένει τη Φάση 1: κάθε φάση σε δική της ουρά
+        out = [j for j in out if bool(j.get("module")) == (a.phase == "2")]
+    json.dump(out, sys.stdout, indent=1, ensure_ascii=False)
+
+
+# ---------------------------------------------------------------- Δ
+
+def _ft(path):
+    try:
+        return json.load(open(path))
+    except (OSError, ValueError):
+        return None
+
+
+def d_of(a_dir, b_dir, o):
+    """Δ για ζεύγος (A από a_dir, B από b_dir) με ft-seed o. None αν λείπει."""
+    fa, fb = _ft(os.path.join(a_dir, f"ft{o}", "A-all", "finetune.json")), _ft(os.path.join(b_dir, f"ft{o}", "B-all", "finetune.json"))
+    if fa is None or fb is None:
+        return None
+    return delta_eq(fa, fb)
+
+
+def delta_eq(fa, fb):
+    """Δ σε ίση μάθηση χωρίς προέκταση. Όποιο σκέλος έμαθε περισσότερο δίνει την καμπύλη· παρεμβάλλεται στο Μ του άλλου.
+    Αν Μ_B ≤ Μ_A: Δ = Ξ_A@Μ_B − Ξ_B (όπως G2γ/G2δ). Αλλιώς: Δ = Ξ_A − Ξ_B@Μ_A. Θετικό = το B ξεχνά λιγότερο."""
+    ma, xa = curve(fa)
+    mb, xb = curve(fb)
+    if mb[-1] <= ma[-1]:
+        o = np.argsort(ma)
+        return float(np.interp(mb[-1], ma[o], xa[o])) - float(xb[-1])
+    o = np.argsort(mb)
+    return float(xa[-1]) - float(np.interp(ma[-1], mb[o], xb[o]))
+
+
+def t_one(x):
+    """t-test ενός δείγματος, H1: μέσος > 0. Επιστρέφει (t, p μονόπλευρο)."""
+    from scipy import stats
+    r = stats.ttest_1samp(x, 0.0, alternative="greater")
+    return float(r.statistic), float(r.pvalue)
+
+
+def icc(groups):
+    """ICC(1) από ANOVA ενός παράγοντα (ίσα n). Επιστρέφει (icc, F, p)."""
+    from scipy import stats
+    g = [np.asarray(x, float) for x in groups]
+    k, n = len(g), len(g[0])
+    grand = np.mean(np.concatenate(g))
+    msb = n * sum((x.mean() - grand) ** 2 for x in g) / (k - 1)
+    msw = sum(((x - x.mean()) ** 2).sum() for x in g) / (k * (n - 1))
+    F = msb / msw if msw > 0 else math.inf
+    return (msb - msw) / (msb + (n - 1) * msw), F, float(stats.f.sf(F, k - 1, k * (n - 1)))
+
+
+# ---------------------------------------------------------------- υποψήφιοι (Β4)
+
+def candidates(a_ck, b_ck, a_json, b_json, corpus, manifest, gold, device):
+    """Υ1–Υ6 για ένα ζεύγος checkpoints Φάσης 1, και οι εκδοχές ανακατέματος των Υ2, Υ3 (20 μεταθέσεις)."""
+    import torch
+    from . import metrics
+    from .finetune import routing, segments
+    from .model import load_checkpoint
+    from .train import load_bin
+    from .traps import geometry_traps, homes
+    seg = segments(manifest)
+    train = load_bin(os.path.join(corpus, "train.bin"))
+    val = load_bin(os.path.join(corpus, "val.bin"))
+    old_val = torch.cat([val[seg[k][2]:seg[k][3]] for k in OLD_SRC.split(",")])
+    out, ms = {}, {}
+    for arm, ck in (("A", a_ck), ("B", b_ck)):
+        m, _ = load_checkpoint(ck, device)
+        ms[arm] = m
+        w_new, _ = routing(m, train[seg["uesp_en"][0]:seg["uesp_en"][1]], 200_000, device)
+        w_old = sum(routing(m, train[seg[k][0]:seg[k][1]], 200_000, device)[0] for k in OLD_SRC.split(","))
+        wn, wo = (w_new / w_new.sum()).numpy(), (w_old / w_old.sum()).numpy()
+        out[f"Y1_{arm}"] = float(wn @ wo / (np.linalg.norm(wn) * np.linalg.norm(wo)))
+        out[f"Y4_{arm}"] = float(1 / (wn ** 2).sum())
+        ex = m.moe.experts
+        W = torch.cat([getattr(ex, p).detach().reshape(ex.w1.shape[0], -1) for p in ("w1", "b1", "w2", "b2")], 1).float()
+        W = torch.nn.functional.normalize(W, dim=1)
+        S = W @ W.T
+        n = S.shape[0]
+        out[f"Y6_{arm}"] = float((S.sum() - n) / (n * (n - 1)))
+    for k in ("Y1", "Y4", "Y6"):
+        out[k] = out[f"{k}_B"] - out[f"{k}_A"]
+    out["Y5"] = json.load(open(b_json))["val_loss"] - json.load(open(a_json))["val_loss"]
+    # Υ2: el↔en χωρίς ίδιο ειδικό (όπως traps), και με τις θέσεις ανακατεμένες
+    home, side, _ = homes(b_ck, val, device)
+    counts = np.bincount(train.numpy(), minlength=ms["B"].cfg.vocab)
+    home = np.asarray(home)
+    if sum(1 for g, e in gold if home[g] >= 0 and home[e] >= 0) < 10:       # σχεδόν κανένα ζευγάρι στο val
+        out["Y2"], out["Y2_perm"] = float("nan"), [float("nan")] * N_PERM
+        gold = None
+    if gold is not None:
+        out["Y2"] = geometry_traps(home, side, gold, counts)["ratio_no_same"]
+        rng = np.random.default_rng(0)
+        perm2 = []
+        for _ in range(N_PERM):
+            pi = rng.permutation(side ** 2)
+            h = np.where(home >= 0, pi[np.clip(home, 0, None)], -1)
+            perm2.append(geometry_traps(h, side, gold, counts)["ratio_no_same"])
+        out["Y2_perm"] = perm2
+    # Υ3: ομαλότητα κλειδιών (γείτονες στον σταυρό − μη γείτονες), και με τις θέσεις ανακατεμένες
+    K = torch.nn.functional.normalize(ms["B"].moe.keys.float(), dim=1).cpu()
+    cross = metrics.cross(side)
+
+    def smooth(Kp):
+        C = Kp @ Kp.T
+        nb = torch.zeros_like(C, dtype=torch.bool)
+        nb[torch.arange(len(C))[:, None], cross[:, 1:]] = True
+        off = ~torch.eye(len(C), dtype=torch.bool)
+        return float(C[nb].mean() - C[off & ~nb].mean())
+    out["Y3"] = smooth(K)
+    out["Y3_perm"] = [smooth(K[torch.from_numpy(np.random.default_rng(100 + i).permutation(len(K)))]) for i in range(N_PERM)]
+    return out
+
+
+PRED = {"Y1": -1, "Y2": 0, "Y3": +1, "Y4": +1, "Y5": 0, "Y6": +1}     # πρόσημο πρόβλεψης ρ(Υ, Δ)· 0 = μόνο |ρ|
+TOPO = ("Y2", "Y3")
+
+
+# ---------------------------------------------------------------- αναφορά
+
+def report(a):
+    from scipy import stats
+    R, L = a.root, []
+    say = L.append
+    # Β1
+    d1 = {s: d_of(f"{R}/b1/s{s}", f"{R}/b1/s{s}", s) for s in B1_SEEDS}
+    ok = {s: d for s, d in d1.items() if d is not None}
+    say("Β1 Δ ανά seed: " + " · ".join(f"s{s} {d:+.4f}" for s, d in ok.items()))
+    if len(ok) < len(B1_SEEDS):
+        say(f"Β1: λείπουν {sorted(set(B1_SEEDS) - set(ok))} → ΧΩΡΙΣ ΕΤΥΜΗΓΟΡΙΑ")
+        return L
+    t, p = t_one(list(ok.values()))
+    gate = p < 0.05 and np.mean(list(ok.values())) > 0
+    say(f"Β1 ΠΥΛΗ: μέσος {np.mean(list(ok.values())):+.4f} · t {t:.2f} · p {p:.4f} → {'ΠΕΡΝΑ' if gate else 'ΔΕΝ ΠΕΡΝΑ (σταματάμε)'}")
+    if not gate:
+        return L
+    # Β2
+    groups = {s: [d1[s]] + [d_of(f"{R}/b1/s{s}", f"{R}/b1/s{s}", o + s) for o in (100, 200)] for s in B1_SEEDS}
+    if any(v is None for g in groups.values() for v in g):
+        say("Β2: λείπουν runs → ΧΩΡΙΣ ΕΤΥΜΗΓΟΡΙΑ")
+        return L
+    for s, g in groups.items():
+        say(f"Β2 s{s}: " + " / ".join(f"{v:+.4f}" for v in g) + f" · μέσος {np.mean(g):+.4f}")
+    r, F, pF = icc(list(groups.values()))
+    v2 = "ΣΤΕΚΕΙ" if r >= 0.5 and pF < 0.05 else ("ΔΕΝ ΣΤΕΚΕΙ" if r < 0.2 else "ΧΩΡΙΣ ΣΥΜΠΕΡΑΣΜΑ")
+    say(f"Β2 ΧΑΡΑΚΤΗΡΑΣ: ICC {r:.3f} · F {F:.2f} · p {pF:.4f} → {v2}")
+    best = max(B1_SEEDS, key=lambda s: d1[s])
+    ranks = []
+    for i in (1, 2):
+        order = sorted(B1_SEEDS, key=lambda s: -groups[s][i])
+        ranks.append(order.index(best) + 1)
+    say(f"Β2 ΚΑΛΥΤΕΡΟ SEED s{best}: θέση στις νέες σειρές {ranks[0]} / {ranks[1]} → "
+        f"{'ΣΤΕΚΕΙ' if max(ranks) <= 3 else 'ΔΕΝ ΣΤΕΚΕΙ (τύχη)'}")
+    sd_within = float(np.mean([np.std(g, ddof=1) for g in groups.values()]))
+    say(f"Β2 SD από τη σειρά finetune (μέσο εντός checkpoint): {sd_within:.4f}")
+    if v2 == "ΔΕΝ ΣΤΕΚΕΙ":
+        return L
+    # Β3
+    for fam in ("key", "w", "data"):
+        ds = []
+        for v in B3_VALUES:
+            a_dir = f"{R}/b1/s0" if fam == "key" else f"{R}/b3/{fam}{v}"
+            ds.append(d_of(a_dir, f"{R}/b3/{fam}{v}", 0))
+        if any(x is None for x in ds):
+            say(f"Β3 {fam}: λείπουν runs")
+            continue
+        ds = [d1[0]] + ds
+        sd = float(np.std(ds, ddof=1))
+        say(f"Β3 {fam}: Δ " + " / ".join(f"{x:+.4f}" for x in ds) + f" · SD {sd:.4f} ({sd / sd_within:.2f}× σειράς) → "
+            f"{'ΜΕΤΡΑΕΙ' if sd >= 1.5 * sd_within else 'δεν μετράει'}")
+    # Β4
+    if not (a.corpus and os.path.exists(os.path.join(a.corpus, "train.bin"))):
+        say("Β4: χωρίς corpus, παραλείπεται")
+        return L
+    import torch
+    from .train import read_gold
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    gold = read_gold(os.path.join(a.corpus, "gold_elen.tsv"))
+
+    def cand(stage, s):
+        b = f"{R}/{stage}/s{s}"
+        f = os.path.join(b, "cand07.json")
+        if not os.path.exists(f):
+            c = candidates(f"{b}/A/epoch1.pt", f"{b}/B/epoch1.pt", f"{b}/A/epoch1.json", f"{b}/B/epoch1.json",
+                           a.corpus, a.manifest, gold, dev)
+            json.dump(c, open(f, "w"), indent=1)
+        return json.load(open(f))
+    C = {s: cand("b1", s) for s in B1_SEEDS}
+    target = np.array([np.mean(groups[s]) for s in B1_SEEDS])
+    passed = []
+    for k, sign in PRED.items():
+        x = np.array([C[s][k] for s in B1_SEEDS])
+        rho = float(stats.spearmanr(x, target).correlation)
+        okk = abs(rho) >= 0.7 and (sign == 0 or np.sign(rho) == sign)
+        line = f"Β4 {k}: ρ {rho:+.3f}"
+        if k in TOPO:
+            pr = [abs(stats.spearmanr([C[s][f'{k}_perm'][i] for s in B1_SEEDS], target).correlation) for i in range(N_PERM)]
+            line += f" · ανακάτεμα μέσο |ρ| {np.mean(pr):.3f}"
+            okk = okk and np.mean(pr) < 0.3
+        say(line + (" → ΠΕΡΝΑ στο holdout" if okk else ""))
+        if okk:
+            passed.append((abs(rho), k, rho))
+    passed = sorted(passed, reverse=True)[:2]
+    say("Β4 προς holdout: " + (", ".join(k for _, k, _ in passed) or "κανένας"))
+    # holdout: προβλέψεις (γράφονται πριν τη Φάση 2 των b4) και ετυμηγορία
+    for _, k, rho in passed:
+        med = float(np.median([C[s][k] for s in B1_SEEDS]))
+        hx = {}
+        for s in B4_SEEDS:
+            if os.path.exists(f"{R}/b4/s{s}/B/epoch1.pt"):
+                hx[s] = cand("b4", s)[k]
+        if hx:
+            hi = {s: (v > med) == (rho > 0) for s, v in hx.items()}       # True = προβλέπει Δ πάνω από τη διάμεσο
+            say(f"Β4 ΠΡΟΒΛΕΨΗ {k} (όριο {med:+.4f}): " + " · ".join(f"s{s} {'πάνω' if h else 'κάτω'}" for s, h in hi.items()))
+            hd = {s: d_of(f"{R}/b4/s{s}", f"{R}/b4/s{s}", s) for s in hx}
+            if all(v is not None for v in hd.values()) and len(hd) == len(B4_SEEDS):
+                dmed = float(np.median(list(d1.values())))
+                right = sum(hi[s] == (hd[s] > dmed) for s in hd)
+                r4 = float(stats.spearmanr([hx[s] for s in hd], [hd[s] for s in hd]).correlation) * (1 if rho > 0 else -1)
+                say(f"Β4 HOLDOUT {k}: ρ (με πρόσημο ανακάλυψης) {r4:+.3f} · σωστά {right}/{len(hd)} → "
+                    f"{'ΣΤΕΚΕΙ' if r4 >= 0.6 and right >= 6 else 'ΔΕΝ ΣΤΕΚΕΙ'}")
+    return L
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=("jobs", "report"))
+    ap.add_argument("--root", default="runs_07")
+    ap.add_argument("--stage", choices=("b0", "b1", "b2", "b3", "b4"))
+    ap.add_argument("--phase", choices=("1", "2", "all"), default="all", help="μόνο Φάση 1, μόνο Φάση 2 ή όλα (για την ουρά: 1 και μετά 2)")
+    ap.add_argument("--corpus", default="corpus_r3")
+    ap.add_argument("--manifest", default="r3_data_manifest.json")
+    ap.add_argument("--train-frac", type=float, default=0, help="0 = όλα τα tokens των παλιών πηγών (όπως G2δ)")
+    ap.add_argument("--gb", type=float, default=1.5)
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args()
+    if a.cmd == "jobs":
+        return jobs(a)
+    txt = "\n".join(report(a))
+    print(txt)
+    if a.out:
+        open(a.out, "w", encoding="utf-8").write(txt + "\n")
+
+
+if __name__ == "__main__":
+    main()
