@@ -1,4 +1,4 @@
-> **Top.Ic / Lightstorm (τοπογραφικό MoE):** το πείραμα ολοκληρώθηκε 12/11/2026. Πορεία, αποτελέσματα και πόρισμα: [`REPORT.md`](REPORT.md) · προεγγραφές: [`METRICS.md`](METRICS.md).
+> **Top.Ic / Lightstorm (τοπογραφικό MoE):** το αρχικό πείραμα ολοκληρώθηκε 12/11/2026, με προσάρτημα συνέχειας στις 06/12/2026 (§9 — απάντηση στα ερωτήματα της §6, Stage-Elastic `σ_floor` & υβριδική ενσωμάτωση `HyDreaT` / `ClassesTrainer`). Πορεία, αποτελέσματα και πόρισμα: [`REPORT.md`](REPORT.md) · προεγγραφές: [`METRICS.md`](METRICS.md).
 
 # mini-bpe-tokenizer
 
