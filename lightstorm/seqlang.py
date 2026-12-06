@@ -77,6 +77,7 @@ def run(a):
 
     measure(0)
     m.train()
+    trace = open(a.trace, "w", buffering=1) if a.trace else None     # μία γραμμή ανά βήμα: οι μπάρες του πιλότου
     t0 = time.time()
     for step, (x, y) in enumerate(mixed(new_train, old_train, m.cfg.ctx, a.batch, total, a.seed, a.mix_old), start=1):
         _, loss, _ = m(x.to(device), y.to(device))
@@ -90,6 +91,8 @@ def run(a):
                 p = min(step / max(1, a.pulse_frac * total), 1.0)
                 m.moe.sigma = s0 * (s1 / s0) ** p
             m.moe.som_step()
+        if trace is not None:
+            trace.write(f"{step}\t{loss.item():.4f}\n")
         if step in marks or step == total:
             measure(step)
             m.train()
@@ -268,7 +271,7 @@ def main():
     import sys
     is_report = len(sys.argv) > 1 and sys.argv[1] == "report"
     r = argparse.ArgumentParser(prog="seqlang [run]")
-    r.add_argument("--trace", default=None, help="για τη συμβατότητα με την ουρά (δεν χρησιμοποιείται)")
+    r.add_argument("--trace", default=None, help="γραμμή ανά βήμα (μπάρες της ουράς)")
     r.add_argument("--ckpt", required=True)
     r.add_argument("--arm", required=True, help="φάκελος εξόδου: A, B ή B-perm")
     r.add_argument("--out", required=True)
