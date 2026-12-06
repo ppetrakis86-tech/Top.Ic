@@ -85,13 +85,17 @@ def run(a):
         torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
         opt.step()
         if m.cfg.arm != "A":
+            if a.sigma_pulse:              # παλμός σ (ιδέα σ_floor του IGCT): s0 → s1 εκθετικά στα πρώτα pulse_frac βήματα
+                s0, s1 = a.sigma_pulse
+                p = min(step / max(1, a.pulse_frac * total), 1.0)
+                m.moe.sigma = s0 * (s1 / s0) ** p
             m.moe.som_step()
         if step in marks or step == total:
             measure(step)
             m.train()
     first, last = hist[0], hist[-1]
     info = {"new_unique": len(new_train), "mix_old": a.mix_old, "arm": a.arm, "base_arm": m.cfg.arm, "ckpt": a.ckpt, "new": a.new, "old": a.old, "lr": a.lr,
-            "sigma": getattr(m.moe, "sigma", None), "eta": getattr(m.moe, "eta", None), "perm_seed": a.perm_seed,
+            "sigma": getattr(m.moe, "sigma", None), "eta": getattr(m.moe, "eta", None), "perm_seed": a.perm_seed, "sigma_pulse": a.sigma_pulse,
             "history": hist, "M": first["val_new"] - last["val_new"], "X": last["val_old"] - first["val_old"],
             "seconds": time.time() - t0}
     out = os.path.join(a.out, a.arm)
@@ -268,6 +272,9 @@ def main():
     r.add_argument("--batch", type=int, default=16)
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--perm-seed", type=int, default=None)
+    r.add_argument("--sigma-pulse", type=float, nargs=2, default=None, metavar=("ΑΡΧΗ", "ΠΑΤΩΜΑ"),
+                   help="μόνο B: το σ ξαναζεσταίνεται στην ΑΡΧΗ και πέφτει στο ΠΑΤΩΜΑ (π.χ. 1.25 0.85)")
+    r.add_argument("--pulse-frac", type=float, default=0.2, help="σε τι μέρος της Φάσης 2 φτάνει το πάτωμα")
     r.add_argument("--save", action="store_true")
     r.add_argument("--deterministic", action="store_true")
     r.add_argument("--max-steps", type=int, default=0, help="μόνο για δοκιμές")
