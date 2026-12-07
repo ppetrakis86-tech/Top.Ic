@@ -17,5 +17,6 @@ for PH in $PHASES; do
     "$PY" -m lightstorm.queue_runs --jobs "$Q/jobs.json" --state "$Q" --min-ram 4
 done
 if [ "$ST" = m7 ]; then "$PY" -m lightstorm.seeds07 report --set m7 --root runs_07 --out runs_07/report_m7.txt || true
+elif [ "$ST" = m7b3 ]; then "$PY" -m lightstorm.seeds07 report --set m7b3 --root runs_07 --out runs_07/report_m7b3.txt || true
 elif [ "$ST" != b0 ]; then "$PY" -m lightstorm.seeds07 report --root runs_07 --out runs_07/report_07.txt || true; fi
 echo "τέλος $ST $(date)" >> runs_07/done.txt

@@ -29,6 +29,9 @@ B3_VALUES = list(range(1, 7))
 N_PERM = 20
 M7_SEEDS = list(range(9))
 M7_LR = 1e-4
+M3_PAIRS = ((0, 8), (0, 1))       # Β3 στο 7M: καλό seed 0 έναντι των δύο χειρότερων (Δ ≈ −0,002 / −0,003)
+M3_FT = 0                         # μία σειρά finetune για όλα τα κελιά (SD σειράς 0,0019)
+M3_MIN = 0.010                    # όριο κύριας επίδρασης (≈ 5× SD σειράς finetune)
 M7_L4 = {0: 0.044, 1: -0.001, 2: 0.030, 3: 0.028, 4: 0.024, 5: 0.026, 6: 0.013, 7: 0.024, 8: -0.004}   # Δ του G2/G2δ (L4)
 
 
@@ -39,10 +42,10 @@ def _frac(manifest):
     return sum(src[k]["train_tokens"] for k in OLD_SRC.split(",")) / sum(v["train_tokens"] for v in src.values()) * (1 - 1e-9)
 
 
-def p1(out, arm, seed, data_seed, key_seed, a):
+def p1(out, arm, seed, data_seed, key_seed, a, size="tiny"):
     frac = a.train_frac if a.train_frac else _frac(a.manifest)
     args = ["--epochs", "1", "--eval-every", "1000", "--vocab", "16384", "--corpus", a.corpus, "--manifest", a.manifest,
-            "--deterministic", "--ckpt-every", "1000", "--size", "tiny", "--side", "4", "--seed", str(seed),
+            "--deterministic", "--ckpt-every", "1000", "--size", size, "--side", "4", "--seed", str(seed),
             "--data-seed", str(data_seed), "--sources", OLD_SRC, "--train-frac", f"{frac:.9f}"]
     if key_seed is not None:
         args += ["--key-seed", str(key_seed)]
@@ -83,6 +86,29 @@ def jobs(a):
         # 3 σειρές finetune ανά seed (s, 100+s, 200+s), όλα στο ίδιο 3060, lr 1e-4 όπως G2δ.
         out = [dict(p2(f"{R}/m7/s{s}", arm, o + s, a), args=p2(f"{R}/m7/s{s}", arm, o + s, a)["args"][:-4] + ["--lr", str(M7_LR), "--eval-at", EVAL_AT], gb=3.0)
                for s in M7_SEEDS for o in (0, 100, 200) for arm in "AB"]
+    elif a.stage == "m7b3":
+        # Β3 στο 7M (Πέτρος 07/12 22:58): πλήρες 2×2×2 {βάρη w, σειρά δεδομένων d, κλειδιά k} ανάμεσα σε καλό και κακό seed.
+        # A δεν έχει κλειδιά: ένα A ανά (w, d). Πρώτα οι βάσεις (ίδιο seed σε όλα), για χρόνο και αναπαραγωγή.
+        cells, acells = [], []
+        for g, b in M3_PAIRS:
+            for v in ((g, g, g), (b, b, b)):
+                cells.append(v); acells.append(v[:2])
+        for g, b in M3_PAIRS:
+            for w in (g, b):
+                for d in (g, b):
+                    acells.append((w, d))
+                    for k in (g, b):
+                        cells.append((w, d, k))
+        cells, acells = list(dict.fromkeys(cells)), list(dict.fromkeys(acells))
+        ac = {f"{R}/m7b3/w{w}d{d}": (w, d) for w, d in acells}
+        bc = {f"{R}/m7b3/w{w}d{d}k{k}": (w, d, k) for w, d, k in cells}
+        p1s = [p1(o, "A", w, d, None, a, "7M") for o, (w, d) in ac.items()] + [p1(o, "B", w, d, k, a, "7M") for o, (w, d, k) in bc.items()]
+        order = {(w, d, k): i for i, (w, d, k) in enumerate(cells)}
+        p1s.sort(key=lambda j: order.get(tuple(int(x) for x in j["args"][j["args"].index("--seed") + 1:j["args"].index("--seed") + 4:2]) + ((int(j["args"][j["args"].index("--key-seed") + 1]),) if "--key-seed" in j["args"] else (int(j["args"][j["args"].index("--seed") + 1]),)), 99))
+        for j in p1s:
+            j["gb"] = 3.0
+        m7ft = lambda base, arm: dict(p2(base, arm, M3_FT, a), gb=3.0, args=p2(base, arm, M3_FT, a)["args"][:-4] + ["--lr", str(M7_LR), "--eval-at", EVAL_AT])
+        out = p1s + [m7ft(o, "A") for o in ac] + [m7ft(o, "B") for o in bc]
     if a.phase != "all":                     # η ουρά δεν περιμένει τη Φάση 1: κάθε φάση σε δική της ουρά
         out = [j for j in out if bool(j.get("module")) == (a.phase == "2")]
     json.dump(out, sys.stdout, indent=1, ensure_ascii=False)
@@ -368,12 +394,62 @@ def report_m7(a):
     return L
 
 
+def report_m7b3(a):
+    """Β3 στο 7M. Κανόνες: METRICS.md «#07 Β3 στο 7M»."""
+    R, L = a.root, []
+    say = L.append
+
+    def cell(w, d, k):
+        return d_of(f"{R}/m7b3/w{w}d{d}", f"{R}/m7b3/w{w}d{d}k{k}", M3_FT)
+
+    def arms(w, d, k):
+        out = []
+        for arm, base in (("A", f"{R}/m7b3/w{w}d{d}"), ("B", f"{R}/m7b3/w{w}d{d}k{k}")):
+            f = _ft(os.path.join(base, f"ft{M3_FT}", f"{arm}-all", "finetune.json"))
+            if f is None:
+                return "—"
+            m, x = curve(f)
+            out.append(f"{arm} Μ {m[-1]:.3f} Ξ {x[-1]:.3f}")
+        return " · ".join(out)
+    ref = d_of(f"{R}/m7/s0", f"{R}/m7/s0", 0)
+    rerun = cell(0, 0, 0)
+    if ref is not None and rerun is not None:
+        say(f"ΑΝΑΠΑΡΑΓΩΓΗ s0: Φάση 1 στο 3060 Δ {rerun:+.4f} · checkpoint L4 Δ {ref:+.4f} → "
+            f"{'ΑΝΑΠΑΡΑΓΕΤΑΙ' if abs(rerun - ref) <= 0.01 else 'ΔΕΝ ΑΝΑΠΑΡΑΓΕΤΑΙ (η Φάση 1 εξαρτάται από την κάρτα)'}")
+    verdict = {}
+    for g, b in M3_PAIRS:
+        D = {}
+        for w in (g, b):
+            for d in (g, b):
+                for k in (g, b):
+                    D[(w, d, k)] = cell(w, d, k)
+                    say(f"ζεύγος {g}/{b} w{w} d{d} k{k}: Δ " + ("—" if D[(w, d, k)] is None else f"{D[(w, d, k)]:+.4f}") + f" · {arms(w, d, k)}")
+        if any(v is None for v in D.values()):
+            say(f"ζεύγος {g}/{b}: λείπουν runs → ΧΩΡΙΣ ΕΤΥΜΗΓΟΡΙΑ")
+            continue
+        say(f"ζεύγος {g}/{b}: όλα καλά − όλα κακά {D[(g, g, g)] - D[(b, b, b)]:+.4f}")
+        for i, fam in enumerate(("βάρη", "δεδομένα", "κλειδιά")):
+            e = float(np.mean([v for c, v in D.items() if c[i] == g]) - np.mean([v for c, v in D.items() if c[i] == b]))
+            verdict.setdefault(fam, []).append(e)
+            say(f"ζεύγος {g}/{b} κύρια επίδραση {fam}: {e:+.4f}")
+        for i, j in ((0, 1), (0, 2), (1, 2)):
+            e = float(np.mean([v * (1 if (c[i] == g) == (c[j] == g) else -1) for c, v in D.items()]))
+            say(f"ζεύγος {g}/{b} αλληλεπίδραση {i}{j} (αναφορά): {e:+.4f}")
+    if len(next(iter(verdict.values()), [])) == len(M3_PAIRS):
+        for fam, es in verdict.items():
+            big = [abs(e) >= M3_MIN for e in es]
+            same = all(np.sign(e) == np.sign(es[0]) for e in es)
+            v = "ΜΕΤΡΑΕΙ" if all(big) and same else ("ΜΙΣΟ" if any(big) else "δεν μετράει")
+            say(f"Β3 7M {fam}: " + " / ".join(f"{e:+.4f}" for e in es) + f" → {v}")
+    return L
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=("jobs", "report"))
     ap.add_argument("--root", default="runs_07")
-    ap.add_argument("--stage", choices=("b0", "b1", "b2", "b3", "b4", "m7"))
-    ap.add_argument("--set", choices=("tiny", "m7", "m7cand"), default="tiny", help="report: tiny (Β1–Β4), m7 (σχέδιο v1 στο 7M), m7cand (υποψήφιοι στο 7M)")
+    ap.add_argument("--stage", choices=("b0", "b1", "b2", "b3", "b4", "m7", "m7b3"))
+    ap.add_argument("--set", choices=("tiny", "m7", "m7cand", "m7b3"), default="tiny", help="report: tiny (Β1–Β4), m7 (σχέδιο v1 στο 7M), m7cand (υποψήφιοι στο 7M)")
     ap.add_argument("--phase", choices=("1", "2", "all"), default="all", help="μόνο Φάση 1, μόνο Φάση 2 ή όλα (για την ουρά: 1 και μετά 2)")
     ap.add_argument("--corpus", default="corpus_r3")
     ap.add_argument("--manifest", default="r3_data_manifest.json")
@@ -383,7 +459,7 @@ def main():
     a = ap.parse_args()
     if a.cmd == "jobs":
         return jobs(a)
-    txt = "\n".join({"m7": report_m7, "m7cand": cand_m7}.get(a.set, report)(a))
+    txt = "\n".join({"m7": report_m7, "m7cand": cand_m7, "m7b3": report_m7b3}.get(a.set, report)(a))
     print(txt)
     if a.out:
         open(a.out, "w", encoding="utf-8").write(txt + "\n")
