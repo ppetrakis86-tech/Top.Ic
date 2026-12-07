@@ -27,6 +27,9 @@ B1_SEEDS = list(range(12))
 B4_SEEDS = list(range(12, 20))
 B3_VALUES = list(range(1, 7))
 N_PERM = 20
+M7_SEEDS = list(range(9))
+M7_LR = 1e-4
+M7_L4 = {0: 0.044, 1: -0.001, 2: 0.030, 3: 0.028, 4: 0.024, 5: 0.026, 6: 0.013, 7: 0.024, 8: -0.004}   # Δ του G2/G2δ (L4)
 
 
 # ---------------------------------------------------------------- jobs
@@ -75,6 +78,11 @@ def jobs(a):
         for v in B3_VALUES:
             out.append(p2(f"{R}/b3/key{v}", "B", 0, a))
             out += [p2(f"{R}/b3/{fam}{v}", arm, 0, a) for fam in ("w", "data") for arm in "AB"]
+    elif a.stage == "m7":
+        # σχέδιο v1 στο 7M (Πέτρος 07/12 14:14): checkpoints Φάσης 1 του G2/G2δ αντιγραμμένα στο ROOT/m7/s<s>/{A,B}/epoch1.pt,
+        # 3 σειρές finetune ανά seed (s, 100+s, 200+s), όλα στο ίδιο 3060, lr 1e-4 όπως G2δ.
+        out = [dict(p2(f"{R}/m7/s{s}", arm, o + s, a), args=p2(f"{R}/m7/s{s}", arm, o + s, a)["args"][:-4] + ["--lr", str(M7_LR), "--eval-at", EVAL_AT], gb=3.0)
+               for s in M7_SEEDS for o in (0, 100, 200) for arm in "AB"]
     if a.phase != "all":                     # η ουρά δεν περιμένει τη Φάση 1: κάθε φάση σε δική της ουρά
         out = [j for j in out if bool(j.get("module")) == (a.phase == "2")]
     json.dump(out, sys.stdout, indent=1, ensure_ascii=False)
@@ -301,11 +309,39 @@ def report(a):
     return L
 
 
+def report_m7(a):
+    """Σχέδιο v1 στο 7M. Κανόνες: METRICS.md «#07 v1 στο 7M»."""
+    from scipy import stats
+    R, L = a.root, []
+    say = L.append
+    G = {s: [d_of(f"{R}/m7/s{s}", f"{R}/m7/s{s}", o + s) for o in (0, 100, 200)] for s in M7_SEEDS}
+    miss = [s for s, g in G.items() if any(v is None for v in g)]
+    for s, g in G.items():
+        say(f"m7 s{s}: " + " / ".join("—" if v is None else f"{v:+.4f}" for v in g) + f" · L4 {M7_L4[s]:+.3f}")
+    if miss:
+        say(f"m7: λείπουν runs στα seeds {miss} → ΧΩΡΙΣ ΕΤΥΜΗΓΟΡΙΑ")
+        return L
+    r, F, pF = icc(list(G.values()))
+    v = "ΣΤΕΚΕΙ" if r >= 0.5 and pF < 0.05 else ("ΔΕΝ ΣΤΕΚΕΙ" if r < 0.2 else "ΧΩΡΙΣ ΣΥΜΠΕΡΑΣΜΑ")
+    say(f"Ε1α ΧΑΡΑΚΤΗΡΑΣ: ICC {r:.3f} · F {F:.2f} · p {pF:.4f} → {v}")
+    ranks = [sorted(M7_SEEDS, key=lambda s: -G[s][i]).index(0) + 1 for i in (1, 2)]
+    m0 = float(np.mean(G[0][1:]))
+    say(f"Ε1β SEED 0: θέση {ranks[0]} / {ranks[1]} στις νέες σειρές · μέσος {m0:+.4f} → "
+        f"{'ΣΤΕΚΕΙ' if max(ranks) <= 3 and m0 >= 0.03 else 'ΔΕΝ ΣΤΕΚΕΙ (τύχη)'}")
+    means = [float(np.mean(g)) for g in G.values()]
+    t, p = t_one(means)
+    say(f"Ε1γ ΦΑΙΝΟΜΕΝΟ: μέσος {np.mean(means):+.4f} · t {t:.2f} · p {p:.4f} → {'ΣΤΕΚΕΙ' if p < 0.05 else 'ΔΕΝ ΣΤΕΚΕΙ'}")
+    say(f"Αναφορά: SD από τη σειρά finetune {np.mean([np.std(g, ddof=1) for g in G.values()]):.4f} · "
+        f"διαφορά υλικού (3060 σειρά s − L4) μέσος {np.mean([G[s][0] - M7_L4[s] for s in M7_SEEDS]):+.4f}")
+    return L
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=("jobs", "report"))
     ap.add_argument("--root", default="runs_07")
-    ap.add_argument("--stage", choices=("b0", "b1", "b2", "b3", "b4"))
+    ap.add_argument("--stage", choices=("b0", "b1", "b2", "b3", "b4", "m7"))
+    ap.add_argument("--set", choices=("tiny", "m7"), default="tiny", help="report: tiny (Β1–Β4) ή m7 (σχέδιο v1 στο 7M)")
     ap.add_argument("--phase", choices=("1", "2", "all"), default="all", help="μόνο Φάση 1, μόνο Φάση 2 ή όλα (για την ουρά: 1 και μετά 2)")
     ap.add_argument("--corpus", default="corpus_r3")
     ap.add_argument("--manifest", default="r3_data_manifest.json")
@@ -315,7 +351,7 @@ def main():
     a = ap.parse_args()
     if a.cmd == "jobs":
         return jobs(a)
-    txt = "\n".join(report(a))
+    txt = "\n".join(report_m7(a) if a.set == "m7" else report(a))
     print(txt)
     if a.out:
         open(a.out, "w", encoding="utf-8").write(txt + "\n")
