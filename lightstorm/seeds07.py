@@ -309,6 +309,38 @@ def report(a):
     return L
 
 
+def cand_m7(a):
+    """Ε1α ΣΤΕΚΕΙ στο 7M → υποψήφιοι Υ1–Υ6 στα 9 checkpoints, κανόνες του Β4 (ανακάλυψη, χωρίς holdout)."""
+    import torch
+    from scipy import stats
+    from .train import read_gold
+    R, L = a.root, []
+    say = L.append
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    gold = read_gold(os.path.join(a.corpus, "gold_elen.tsv"))
+    G = {s: [d_of(f"{R}/m7/s{s}", f"{R}/m7/s{s}", o + s) for o in (0, 100, 200)] for s in M7_SEEDS}
+    target = np.array([np.mean(G[s]) for s in M7_SEEDS])
+    C = {}
+    for s in M7_SEEDS:
+        b = f"{R}/m7/s{s}"
+        f = os.path.join(b, "cand07.json")
+        if not os.path.exists(f):
+            json.dump(candidates(f"{b}/A/epoch1.pt", f"{b}/B/epoch1.pt", f"{b}/A/epoch1.json", f"{b}/B/epoch1.json",
+                                 a.corpus, a.manifest, gold, dev), open(f, "w"), indent=1)
+        C[s] = json.load(open(f))
+    for k, sign in PRED.items():
+        x = np.array([C[s][k] for s in M7_SEEDS])
+        rho = float(stats.spearmanr(x, target).correlation)
+        ok = abs(rho) >= 0.7 and (sign == 0 or np.sign(rho) == sign)
+        line = f"m7 {k}: " + " ".join(f"{v:+.3f}" for v in x) + f" · ρ {rho:+.3f}"
+        if k in TOPO:
+            pr = [abs(stats.spearmanr([C[s][f"{k}_perm"][i] for s in M7_SEEDS], target).correlation) for i in range(N_PERM)]
+            line += f" · ανακάτεμα μέσο |ρ| {np.nanmean(pr):.3f}"
+            ok = ok and np.nanmean(pr) < 0.3
+        say(line + (" → ΠΕΡΝΑ (ανακάλυψη)" if ok else ""))
+    return L
+
+
 def report_m7(a):
     """Σχέδιο v1 στο 7M. Κανόνες: METRICS.md «#07 v1 στο 7M»."""
     from scipy import stats
@@ -341,7 +373,7 @@ def main():
     ap.add_argument("cmd", choices=("jobs", "report"))
     ap.add_argument("--root", default="runs_07")
     ap.add_argument("--stage", choices=("b0", "b1", "b2", "b3", "b4", "m7"))
-    ap.add_argument("--set", choices=("tiny", "m7"), default="tiny", help="report: tiny (Β1–Β4) ή m7 (σχέδιο v1 στο 7M)")
+    ap.add_argument("--set", choices=("tiny", "m7", "m7cand"), default="tiny", help="report: tiny (Β1–Β4), m7 (σχέδιο v1 στο 7M), m7cand (υποψήφιοι στο 7M)")
     ap.add_argument("--phase", choices=("1", "2", "all"), default="all", help="μόνο Φάση 1, μόνο Φάση 2 ή όλα (για την ουρά: 1 και μετά 2)")
     ap.add_argument("--corpus", default="corpus_r3")
     ap.add_argument("--manifest", default="r3_data_manifest.json")
@@ -351,7 +383,7 @@ def main():
     a = ap.parse_args()
     if a.cmd == "jobs":
         return jobs(a)
-    txt = "\n".join(report_m7(a) if a.set == "m7" else report(a))
+    txt = "\n".join({"m7": report_m7, "m7cand": cand_m7}.get(a.set, report)(a))
     print(txt)
     if a.out:
         open(a.out, "w", encoding="utf-8").write(txt + "\n")
