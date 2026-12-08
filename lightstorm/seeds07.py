@@ -32,6 +32,15 @@ M7_LR = 1e-4
 M3_PAIRS = ((0, 8), (0, 1))       # Β3 στο 7M: καλό seed 0 έναντι των δύο χειρότερων (Δ ≈ −0,002 / −0,003)
 M3_FT = 0                         # μία σειρά finetune για όλα τα κελιά (SD σειράς 0,0019)
 M3_MIN = 0.010                    # όριο κύριας επίδρασης (≈ 5× SD σειράς finetune)
+# #08: Φάση 2 με δομή IGCT (τάξη 2 = uesp_en, stratified replay 1 παράθυρο ανά παλιά πηγή, WSD, παλμός σ στο B)
+IG_ARMS = {   # όνομα σκέλους → (βάση A/B, επιπλέον ορίσματα finetune)
+    "A-rep": ("A", ["--replay", "1"]),
+    "B-rep": ("B", ["--replay", "1"]),
+    "A-igct": ("A", ["--replay", "1", "--schedule", "wsd"]),
+    "B-igctnp": ("B", ["--replay", "1", "--schedule", "wsd"]),
+    "B-igct": ("B", ["--replay", "1", "--schedule", "wsd", "--sigma-pulse", "1.25", "0.85"]),
+}
+IG_MIN = 0.010                    # ≈ 5× SD σειράς finetune (0,0019)
 M7_L4 = {0: 0.044, 1: -0.001, 2: 0.030, 3: 0.028, 4: 0.024, 5: 0.026, 6: 0.013, 7: 0.024, 8: -0.004}   # Δ του G2/G2δ (L4)
 
 
@@ -109,6 +118,13 @@ def jobs(a):
             j["gb"] = 3.0
         m7ft = lambda base, arm: dict(p2(base, arm, M3_FT, a), gb=3.0, args=p2(base, arm, M3_FT, a)["args"][:-4] + ["--lr", str(M7_LR), "--eval-at", EVAL_AT])
         out = p1s + [m7ft(o, "A") for o in ac] + [m7ft(o, "B") for o in bc]
+    elif a.stage == "m7igct":
+        # #08 (Μέρος 1): ίδια checkpoints και ίδια σειρά finetune (ft-seed s) με το «σειρά s» του v1· μόνο η Φάση 2 αλλάζει.
+        for s in M7_SEEDS:
+            for name, (base, extra) in IG_ARMS.items():
+                j = p2(f"{R}/m7/s{s}", base, s, a)
+                j.update(arm=name, gb=3.0, args=j["args"][:-4] + ["--lr", str(M7_LR), "--eval-at", EVAL_AT] + extra)
+                out.append(j)
     if a.phase != "all":                     # η ουρά δεν περιμένει τη Φάση 1: κάθε φάση σε δική της ουρά
         out = [j for j in out if bool(j.get("module")) == (a.phase == "2")]
     json.dump(out, sys.stdout, indent=1, ensure_ascii=False)
@@ -394,6 +410,78 @@ def report_m7(a):
     return L
 
 
+def _ftj(base, o, arm):
+    return _ft(os.path.join(base, f"ft{o}", arm, "finetune.json"))
+
+
+def t_at(f, target):
+    """tokens νέας πηγής ώσπου το Μ να φτάσει target (γραμμική παρεμβολή στα σημεία μέτρησης)· None αν δεν φτάνει."""
+    h = f["history"]
+    m = [h[0]["val_new"] - p["val_new"] for p in h]
+    for i in range(1, len(h)):
+        if m[i] >= target:
+            t0, t1, m0, m1 = h[i - 1]["tokens"], h[i]["tokens"], m[i - 1], m[i]
+            return t0 + (t1 - t0) * (target - m0) / max(m1 - m0, 1e-12)
+    return None
+
+
+def report_m7igct(a):
+    """#08 Μέρος 1. Κανόνες: METRICS.md «#08 Μέρος 1» (γράφτηκαν πριν τρέξει)."""
+    from scipy import stats
+    R, L = a.root, []
+    say = L.append
+    F = {s: {n: _ftj(f"{R}/m7/s{s}", s, n) for n in ("A-all", "B-all", *IG_ARMS)} for s in M7_SEEDS}
+    miss = sorted({(s, n) for s in M7_SEEDS for n, v in F[s].items() if v is None})
+    if miss:
+        say(f"#08 Μ1: λείπουν {len(miss)} runs ({miss[:6]}…) → ΧΩΡΙΣ ΕΤΥΜΗΓΟΡΙΑ")
+        return L
+    for s in M7_SEEDS:
+        say(f"s{s}: " + " · ".join(f"{n} Μ {curve(F[s][n])[0][-1]:.3f} Ξ {curve(F[s][n])[1][-1]:.3f}" for n in F[s]))
+    d = lambda x, y: [delta_eq(F[s][x], F[s][y]) for s in M7_SEEDS]
+    D = {"plain": d("A-all", "B-all"), "rep": d("A-rep", "B-rep"), "igct": d("A-igct", "B-igct"), "igctnp": d("A-igct", "B-igctnp")}
+    for k, v in D.items():
+        say(f"Δ(B ξεχνά λιγότερο) {k}: " + " ".join(f"{x:+.3f}" for x in v) + f" · μέσος {np.mean(v):+.4f} · SD {np.std(v, ddof=1):.4f}")
+    for r, (pl, ig) in {"A": ("A-all", "A-igct"), "B": ("B-all", "B-igct")}.items():
+        v = d(pl, ig)
+        t, p = t_one(v)
+        say(f"Ε1 ΔΟΜΗ ΜΕΙΩΝΕΙ ΛΗΘΗ ({r}): {np.mean(v):+.4f} · p {p:.4f} → {'ΣΤΕΚΕΙ' if np.mean(v) >= 0.02 and p < 0.05 else 'ΔΕΝ ΣΤΕΚΕΙ'}")
+        say(f"   από το replay μόνο ({r}): {np.mean(d(pl, r + '-rep')):+.4f}")
+    t, p = t_one(D["igct"])
+    say(f"Ε2 B ΞΕΧΝΑ ΛΙΓΟΤΕΡΟ ΜΕΣΑ ΣΤΗ ΔΟΜΗ: μέσος {np.mean(D['igct']):+.4f} · t {t:.2f} · p {p:.4f} → "
+        f"{'ΣΤΕΚΕΙ' if np.mean(D['igct']) >= IG_MIN and p < 0.05 else 'ΔΕΝ ΣΤΕΚΕΙ'}")
+    diff = np.array(D["igct"]) - np.array(D["plain"])
+    pg = stats.ttest_1samp(diff, 0, alternative="greater").pvalue
+    pl_ = stats.ttest_1samp(diff, 0, alternative="less").pvalue
+    v = "ΜΕΓΑΛΩΝΕΙ" if diff.mean() >= IG_MIN and pg < 0.05 else ("ΜΙΚΡΑΙΝΕΙ" if diff.mean() <= -IG_MIN and pl_ < 0.05 else "ΙΔΙΟ")
+    say(f"Ε2β ΚΕΡΔΟΣ B ΜΕ ΔΟΜΗ − ΧΩΡΙΣ: {diff.mean():+.4f} · p> {pg:.4f} · p< {pl_:.4f} → {v}")
+    sp, si = np.std(D["plain"], ddof=1), np.std(D["igct"], ddof=1)
+    x, y = np.array(D["plain"]), np.array(D["igct"])
+    pm = stats.pearsonr(x + y, x - y)
+    ratio = si / max(sp, 1e-12)
+    say(f"Ε3 ΔΙΑΣΠΟΡΑ SEEDS: SD με δομή {si:.4f} / χωρίς {sp:.4f} = {ratio:.2f} (Pitman–Morgan p {pm.pvalue:.3f}) → "
+        f"{'ΜΙΚΡΑΙΝΕΙ' if ratio <= 0.7 else ('ΜΕΓΑΛΩΝΕΙ' if ratio >= 1 / 0.7 else 'ΙΔΙΑ')}")
+    xa = lambda n: np.mean([curve(F[s][n])[1][-1] for s in M7_SEEDS])
+    say(f"   αναφορά κλίμακας: μέσο Ξ_A χωρίς δομή {xa('A-all'):.4f} · με δομή {xa('A-igct'):.4f} "
+        f"(αν η λήθη μικραίνει, μικρότερη SD του Δ είναι εν μέρει θέμα κλίμακας)")
+    for r, (pl, ig) in {"A": ("A-all", "A-igct"), "B": ("B-all", "B-igct")}.items():
+        rs, rc = [], []
+        for s in M7_SEEDS:
+            tgt = 0.5 * curve(F[s]["A-all"])[0][-1]
+            tp, ti = t_at(F[s][pl], tgt), t_at(F[s][ig], tgt)
+            rs.append(float("inf") if ti is None or not tp else ti / tp)
+            fi = F[s][ig]
+            rc.append(rs[-1] * fi["history"][-1]["tokens_total"] / fi["history"][-1]["tokens"])
+        n_fast = sum(x < 1 for x in rs)
+        say(f"Ε4 ΤΑΧΥΤΗΤΑ ({r}): T_δομή/T_χωρίς (tokens νέας πηγής ως 50% του Μ του A-all) " + " ".join(f"{x:.2f}" for x in rs)
+            + f" · διάμεσος {np.median(rs):.2f} · <1 σε {n_fast}/9 → {'ΤΑΧΥΤΕΡΟ' if np.median(rs) <= 0.9 and n_fast >= 7 else 'ΟΧΙ ΤΑΧΥΤΕΡΟ'}"
+            + f" · ανά συνολικό υπολογισμό διάμεσος {np.median(rc):.2f}")
+    v = d("B-igctnp", "B-igct")
+    p2s = stats.ttest_1samp(v, 0).pvalue
+    say(f"Ε5 ΠΑΛΜΟΣ σ (το μόνο τοπογραφικό κομμάτι): {np.mean(v):+.4f} · p {p2s:.4f} → "
+        f"{'ΜΕΤΡΑΕΙ' if abs(np.mean(v)) >= IG_MIN and p2s < 0.05 else 'δεν μετράει'}")
+    return L
+
+
 def report_m7b3(a):
     """Β3 στο 7M. Κανόνες: METRICS.md «#07 Β3 στο 7M»."""
     R, L = a.root, []
@@ -448,8 +536,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=("jobs", "report"))
     ap.add_argument("--root", default="runs_07")
-    ap.add_argument("--stage", choices=("b0", "b1", "b2", "b3", "b4", "m7", "m7b3"))
-    ap.add_argument("--set", choices=("tiny", "m7", "m7cand", "m7b3"), default="tiny", help="report: tiny (Β1–Β4), m7 (σχέδιο v1 στο 7M), m7cand (υποψήφιοι στο 7M)")
+    ap.add_argument("--stage", choices=("b0", "b1", "b2", "b3", "b4", "m7", "m7b3", "m7igct"))
+    ap.add_argument("--set", choices=("tiny", "m7", "m7cand", "m7b3", "m7igct"), default="tiny", help="report: tiny (Β1–Β4), m7 (σχέδιο v1 στο 7M), m7cand (υποψήφιοι στο 7M)")
     ap.add_argument("--phase", choices=("1", "2", "all"), default="all", help="μόνο Φάση 1, μόνο Φάση 2 ή όλα (για την ουρά: 1 και μετά 2)")
     ap.add_argument("--corpus", default="corpus_r3")
     ap.add_argument("--manifest", default="r3_data_manifest.json")
@@ -459,7 +547,7 @@ def main():
     a = ap.parse_args()
     if a.cmd == "jobs":
         return jobs(a)
-    txt = "\n".join({"m7": report_m7, "m7cand": cand_m7, "m7b3": report_m7b3}.get(a.set, report)(a))
+    txt = "\n".join({"m7": report_m7, "m7cand": cand_m7, "m7b3": report_m7b3, "m7igct": report_m7igct}.get(a.set, report)(a))
     print(txt)
     if a.out:
         open(a.out, "w", encoding="utf-8").write(txt + "\n")

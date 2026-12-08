@@ -101,6 +101,17 @@ def main():
     ap.add_argument("--deterministic", action="store_true")
     ap.add_argument("--trace", default=None, help="για τη συμβατότητα με την ουρά (γράφει ένα βήμα ανά γραμμή)")
     ap.add_argument("--max-steps", type=int, default=0, help="μόνο για δοκιμές")
+    # #08 δομημένη Φάση 2 κατά IGCT (όλα ανενεργά από προεπιλογή → ίδια συμπεριφορά με πριν)
+    ap.add_argument("--replay", type=int, default=0, help="παράθυρα ανά παλιά πηγή σε κάθε batch (stratified, ξεχωριστή θέση ανά πηγή)· "
+                    "βγαίνουν από το --batch, τα tokens της νέας πηγής μετριούνται χωριστά ώστε τα --eval-at να είναι tokens νέας πηγής")
+    ap.add_argument("--schedule", choices=("const", "wsd"), default="const", help="wsd = warmup-stable-cosine όπως GradeSpec του ClassesTrainer")
+    ap.add_argument("--warmup-frac", type=float, default=0.07)
+    ap.add_argument("--cooldown-frac", type=float, default=0.17)
+    ap.add_argument("--start-lr", type=float, default=1e-5)
+    ap.add_argument("--end-ratio", type=float, default=0.167, help="τελικό lr / lr (6e-5 / 3,6e-4 της Τάξης 2 του προτύπου)")
+    ap.add_argument("--sigma-pulse", type=float, nargs=2, default=None, metavar=("ΑΡΧΗ", "ΠΑΤΩΜΑ"),
+                    help="μόνο B: σ γραμμικά από ΑΡΧΗ σε ΠΑΤΩΜΑ στα πρώτα --pulse-frac βήματα, μετά μένει στο ΠΑΤΩΜΑ (grade_som του ClassesTrainer)")
+    ap.add_argument("--pulse-frac", type=float, default=0.2)
     a = ap.parse_args()
     if a.deterministic:
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -119,14 +130,17 @@ def main():
     t0_, t1_, v0_, v1_ = seg[a.new]
     new_train, new_val = train[t0_:t1_], val[v0_:v1_]
     old_val = torch.cat([val[seg[k][2]:seg[k][3]] for k in a.old.split(",")])
+    old_train = [train[seg[k][0]:seg[k][1]].clone() for k in a.old.split(",")] if a.replay else []
     del train
+    assert not a.sigma_pulse or m.cfg.arm != "A", "ο παλμός σ είναι μόνο για το B"
 
     wins, mass = routing(m, new_train, a.select_tokens, device)
     chosen = choose(m, a.mode, wins, mass, a.seed)
     win = int(wins.argmax())
     cross = m.moe.cross0[win].tolist() if m.cfg.arm != "A" else None
     info = {"arm": a.arm, "mode": a.mode, "base_arm": m.cfg.arm, "ckpt": a.ckpt, "chosen": chosen, "lr": a.lr,
-            "sigma": getattr(m.moe, "sigma", None), "win_share": (wins / wins.sum()).tolist(),
+            "sigma": getattr(m.moe, "sigma", None), "replay": a.replay, "schedule": a.schedule,
+            "sigma_pulse": a.sigma_pulse, "batch_new": a.batch - a.replay * len(a.old.split(",")) if a.replay else a.batch, "win_share": (wins / wins.sum()).tolist(),
             "mass_share": (mass / mass.sum()).tolist(),
             "chosen_win_share": float(wins[chosen].sum() / wins.sum()),
             "chosen_mass_share": float(mass[chosen].sum() / mass.sum()),
@@ -144,7 +158,9 @@ def main():
         p.requires_grad_(True)
     opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.1, betas=(0.9, 0.95))
 
-    tps = a.batch * m.cfg.ctx
+    nb = a.batch - a.replay * len(old_train)              # παράθυρα νέας πηγής ανά βήμα
+    assert nb > 0
+    tps = nb * m.cfg.ctx                                    # tokens ΝΕΑΣ πηγής ανά βήμα (τα --eval-at μετράνε αυτά)
     marks = sorted({math.ceil(float(t) / tps) for t in a.eval_at.split(",")})
     total = a.max_steps or marks[-1]
     hist = []
@@ -152,14 +168,41 @@ def main():
     def measure(step):
         r_new = evaluate(m, new_val, m.cfg.ctx, device, {})["val_loss"]
         r_old = evaluate(m, old_val, m.cfg.ctx, device, {})["val_loss"]
-        hist.append({"step": step, "tokens": step * tps, "val_new": r_new, "val_old": r_old})
+        hist.append({"step": step, "tokens": step * tps, "tokens_total": step * a.batch * m.cfg.ctx,
+                     "lr": lr_at(step), "sigma": getattr(m.moe, "sigma", None), "val_new": r_new, "val_old": r_old})
         print(f"{a.arm} βήμα {step:5d} · {step * tps:,} tok · νέο {r_new:.4f} · παλιό {r_old:.4f}", flush=True)
 
-    measure(0)
+    def lr_at(step):
+        if a.schedule == "const":
+            return a.lr
+        w, c = round(a.warmup_frac * total), round(a.cooldown_frac * total)
+        if step <= w:
+            return a.start_lr + (a.lr - a.start_lr) * step / max(1, w)
+        if step <= total - c:
+            return a.lr
+        t = (step - (total - c)) / max(1, c)
+        end = a.lr * a.end_ratio
+        return end + 0.5 * (a.lr - end) * (1.0 + math.cos(math.pi * t))
+
+    def sigma_at(step):
+        s0, s1 = a.sigma_pulse
+        p = min(step / max(1.0, a.pulse_frac * total), 1.0)
+        return s0 + (s1 - s0) * p
+
+    measure(0)                                              # με το σ του checkpoint, ώστε το Ξ να ξεκινά από το ίδιο σημείο
     m.train()
+    olds = [batches(d, m.cfg.ctx, a.replay, total, a.seed + 1000 * (i + 1)) for i, d in enumerate(old_train)]
     trace = open(a.trace, "w") if a.trace else None
     t0 = time.time()
-    for step, (x, y) in enumerate(batches(new_train, m.cfg.ctx, a.batch, total, a.seed), start=1):
+    for step, (x, y) in enumerate(batches(new_train, m.cfg.ctx, nb, total, a.seed), start=1):
+        if olds:
+            parts = [next(g) for g in olds]
+            x = torch.cat([x] + [p[0] for p in parts])
+            y = torch.cat([y] + [p[1] for p in parts])
+        for g_ in opt.param_groups:
+            g_["lr"] = lr_at(step)
+        if a.sigma_pulse:
+            m.moe.sigma = sigma_at(step)
         x, y = x.to(device), y.to(device)
         logits, _, _ = m(x, y)
         ce = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1))   # χωρίς lb: το gate είναι παγωμένο
